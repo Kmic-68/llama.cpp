@@ -28,3 +28,6 @@ bool ggml_cuda_op_rms_norm_mul_silu_gate(ggml_backend_cuda_context & ctx, ggml_t
                                          const ggml_tensor * gate, ggml_tensor * out, bool check_only);
 
 bool ggml_cuda_op_rms_norm_mul_q8(ggml_backend_cuda_context & ctx, ggml_tensor * rms, ggml_tensor * mul_tensor, block_q8_1 * q8);
+// [MUL by w ->] L2_NORM -> SCALE [-> MUL by f], w broadcasts over the rows, f is one value per channel/sample
+void ggml_cuda_op_l2_clip(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * w, const ggml_tensor * l2_norm,
+        const ggml_tensor * scale, const ggml_tensor * f, ggml_tensor * dst);

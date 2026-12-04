@@ -1,5 +1,6 @@
 #include "tile-mm.cuh"
 #include "mmid.cuh"
+#include "mmid-bounds.cuh"
 #include "unary.cuh"
 
 // rows of skipped slots (expert id < 0) get zeros: the grouped GEMM never writes them (from wispoffates' mmid.cu, local here)
@@ -1336,7 +1337,7 @@ bool ggml_cuda_tile_mm_id_try(ggml_backend_cuda_context & ctx, const ggml_tensor
         tile_mm_zero_skipped<<<(int) n_tokens, 256, 0, stream>>>((const int32_t *) ids->data, (float *) dstb->data, (int) M, (int) n_used, si1,
                                              (int64_t) (dstb->nb[1]/sizeof(float)), (int64_t) (dstb->nb[2]/sizeof(float)));
     }
-    ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), bounds.get(), (int) n_experts, (int) n_tokens,
+    ggml_cuda_launch_mm_ids_helper_bounds((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), bounds.get(), (int) n_experts, (int) n_tokens,
                                    (int) n_used, (int) nch, si1, sis1, /*write_inverse =*/ false, stream);
     // split tile lists (GGML_CUDA_TMM_SPLIT_TILES knob): remainders of <= bns tokens go to a narrow kernel (row-per-thread paths of
     // IQ3_S 160-row (10 tokens) and IQ4_NL / Q8_0 (24 tokens))
