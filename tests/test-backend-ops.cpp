@@ -5596,17 +5596,18 @@ struct test_hc_mix : public test_case {
     const int64_t lr;
     const int64_t n_tokens;
     const bool    inject;
+    const bool    merged;
 
     std::string vars() override {
-        return VARS_TO_STR4(n_embd, lr, n_tokens, inject);
+        return VARS_TO_STR5(n_embd, lr, n_tokens, inject, merged);
     }
 
     double max_nmse_err() override {
         return 5e-4;   // q8_1 activations against the reference's f32
     }
 
-    test_hc_mix(int64_t n_embd = 256, int64_t lr = 64, int64_t n_tokens = 1, bool inject = true)
-        : n_embd(n_embd), lr(lr), n_tokens(n_tokens), inject(inject) {}
+    test_hc_mix(int64_t n_embd = 256, int64_t lr = 64, int64_t n_tokens = 1, bool inject = true, bool merged = false)
+        : n_embd(n_embd), lr(lr), n_tokens(n_tokens), inject(inject), merged(merged) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t hc = 4;
@@ -5614,11 +5615,12 @@ struct test_hc_mix : public test_case {
         ggml_set_name(x, "x");
         ggml_tensor * wn = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd*hc);
         ggml_set_name(wn, "w_norm");
-        ggml_tensor * wd = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd*hc, lr);
+        // merged: the inject rows ride in w_down as q8_0 ([down | inject], the 12-03 qwen4exp layout)
+        ggml_tensor * wd = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd*hc, lr + (merged ? hc : 0));
         ggml_set_name(wd, "w_down");
         ggml_tensor * wu = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, lr, n_embd*hc);
         ggml_set_name(wu, "w_up");
-        ggml_tensor * wi = inject ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd*hc, hc) : nullptr;
+        ggml_tensor * wi = inject && !merged ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd*hc, hc) : nullptr;
         if (wi) {
             ggml_set_name(wi, "w_inject");
         }
@@ -12766,6 +12768,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_hc_mix(2560, 320, nt));
     }
     test_cases.emplace_back(new test_hc_mix(512, 320, 2, false));
+    for (int64_t nt : {1, 3, 8}) {
+        test_cases.emplace_back(new test_hc_mix(2048, 256, nt, true, true));
+    }
     test_cases.emplace_back(new test_hc_mix(2560, 320, 9));   // past the CUDA kernel's window: not supported, CPU only
     test_cases.emplace_back(new test_dsv4_hc_pre(1, 4, 1));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17));

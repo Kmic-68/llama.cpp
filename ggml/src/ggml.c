@@ -7053,7 +7053,9 @@ struct ggml_tensor * ggml_hc_mix(
     const int64_t n_embd = x->ne[0], hc = x->ne[1], n_tokens = x->ne[2];
     GGML_ASSERT(x->ne[3] == 1);
     GGML_ASSERT(ggml_nelements(w_norm) == n_embd*hc);
-    GGML_ASSERT(w_down->ne[0] == n_embd*hc && w_up->ne[1] == n_embd*hc && w_up->ne[0] == w_down->ne[1]);
+    // w_down is [down] (lr rows), or the merged [down | inject] (lr + hc rows) with w_inject null
+    GGML_ASSERT(w_down->ne[0] == n_embd*hc && w_up->ne[1] == n_embd*hc &&
+                (w_up->ne[0] == w_down->ne[1] || (w_inject == NULL && w_down->ne[1] == w_up->ne[0] + hc)));
     GGML_ASSERT(w_inject == NULL || (w_inject->type == GGML_TYPE_F32 && w_inject->ne[0] == n_embd*hc && w_inject->ne[1] == hc));
 
     // [mixed (n_embd x n_tokens) | inject (hc x n_tokens)], both contiguous

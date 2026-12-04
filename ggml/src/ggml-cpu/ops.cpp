@@ -11723,8 +11723,9 @@ void ggml_compute_forward_hc_mix(
     const ggml_tensor * wu = dst->src[3];
     const ggml_tensor * wi = dst->src[4];
     const float eps = ggml_get_op_params_f32(dst, 0);
-    const int64_t n = x->ne[0], hc = x->ne[1], nt = x->ne[2], d = n*hc, lr = wd->ne[1];
-    std::vector<float> xn(d), lo(lr), row(std::max<int64_t>(d, lr)), gate(d);
+    // lr: the low rank (w_up's K); w_down may also hold the hc inject rows after the lr down rows (merged weight)
+    const int64_t n = x->ne[0], hc = x->ne[1], nt = x->ne[2], d = n*hc, lr = wu->ne[0], nwd = wd->ne[1];
+    std::vector<float> xn(d), lo(lr), row(std::max<int64_t>(d, lr)), gate(d), inj_m(hc, 0.0f);
     const auto * tf_d = ggml_get_type_traits(wd->type);
     const auto * tf_u = ggml_get_type_traits(wu->type);
     for (int64_t t = 0; t < nt; t++) {
@@ -11739,7 +11740,7 @@ void ggml_compute_forward_hc_mix(
                 xn[c*n + i] = xr[i]*rs*((const float *) wn->data)[c*n + i];
             }
         }
-        for (int64_t r = 0; r < lr; r++) {
+        for (int64_t r = 0; r < nwd; r++) {
             const char * wr = (const char *) wd->data + r*wd->nb[1];
             if (wd->type == GGML_TYPE_F32) {
                 memcpy(row.data(), wr, d*sizeof(float));
@@ -11751,7 +11752,11 @@ void ggml_compute_forward_hc_mix(
                 s += (double) row[i]*xn[i];
             }
             const float v = (float) s/(float) hc;
-            lo[r] = v/(1.0f + expf(-v));
+            if (r < lr) {
+                lo[r] = v/(1.0f + expf(-v));
+            } else {
+                inj_m[r - lr] = v;
+            }
         }
         for (int64_t r = 0; r < d; r++) {
             const char * wr = (const char *) wu->data + r*wu->nb[1];
@@ -11782,8 +11787,10 @@ void ggml_compute_forward_hc_mix(
                 for (int64_t i = 0; i < d; i++) {
                     s += (double) wr[i]*xn[i];
                 }
+                inj[c] = (float) s/(float) hc;   // the graph scales the inject rows by 1/hc too (upstream 2280f0fd1)
+            } else {
+                inj[c] = inj_m[c];
             }
-            inj[c] = (float) s;
         }
     }
 }

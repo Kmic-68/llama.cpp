@@ -3,7 +3,8 @@
 //   k_hc_mix_down: block (column slice s, row group g): x = R * w_norm over the slice, its square sums, x as int8 per 32;
 //                  the group's down rows (q8_0) and, in the last group, the inject rows (f32) against the slice -> partials.
 //   k_hc_mix_up:   block = HM_UPC columns of every stream: the up rows (q8_0) . lo, then mean_c xn_c * sigmoid(gate_c).
-//   k_hc_mix_reduce: block t: rs per stream, lo = silu(sum_c rs_c * partial_c / hc) as q8_1, the inject rows.
+//   k_hc_mix_reduce: block t: rs per stream, lo = silu(sum_c rs_c * partial_c / hc) as q8_1, the inject rows (also / hc).
+// The inject rows are f32 (w_inject), or q8_0 rows lr..lr+hc of w_down (the merged [down | inject] weight).
 // The rms factor is applied after the dots (rms_norm is a per-stream scalar), so x is quantized before it; the sums run in
 // fp32 in a fixed order (deterministic; the order differs from the unfused graph's).
 
@@ -44,9 +45,9 @@ static __device__ __forceinline__ float hm_ld_q8_0(const char * p, int (&q)[8]) 
 template <int T>
 static __global__ void __launch_bounds__(256) k_hc_mix_down(
         const float * __restrict__ R, const float * __restrict__ wn, const char * __restrict__ wdown, const size_t nb_down,
-        const float * __restrict__ winj, const int n, const int lr, float * __restrict__ part, float * __restrict__ ssq) {
+        const float * __restrict__ winj, const int n, const int lr, const int nq8, float * __restrict__ part, float * __restrict__ ssq) {
     const int d = n*HM_HC;
-    const int nrows = lr + (winj ? HM_HC : 0), rpg = (nrows + HM_NG - 1)/HM_NG;
+    const int nrows = nq8 + (winj ? HM_HC : 0), rpg = (nrows + HM_NG - 1)/HM_NG;
     const int s = blockIdx.x, g = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     __shared__ float  xs[T][HM_COLS];
     __shared__ int8_t xq[T][HM_COLS];
@@ -86,7 +87,7 @@ static __global__ void __launch_bounds__(256) k_hc_mix_down(
         const int row = rb + rw;
         const bool live = row < r1;
         float acc[T];
-        if (live && row < lr) {
+        if (live && row < nq8) {
             int q[8];
             const float dw = hm_ld_q8_0(wdown + (size_t) row*nb_down + (size_t) (s*(HM_COLS/QK8_0) + j)*sizeof(block_q8_0), q);
 #pragma unroll
@@ -100,7 +101,7 @@ static __global__ void __launch_bounds__(256) k_hc_mix_down(
                 acc[t] = dw*xd[t][j]*(float) si;
             }
         } else if (live) {
-            const float4 * w4 = (const float4 *) (winj + (size_t) (row - lr)*d + s*HM_COLS + j*32);
+            const float4 * w4 = (const float4 *) (winj + (size_t) (row - nq8)*d + s*HM_COLS + j*32);
             float4 w[8];
 #pragma unroll
             for (int u = 0; u < 8; ++u) {
@@ -180,7 +181,7 @@ static __global__ void __launch_bounds__(HM_MAXLR + 32) k_hc_mix_reduce(
             b.ds = make_half2(dq, sm);
         }
     } else if (r >= lr && r < lr + HM_HC) {
-        dst[(size_t) T*n + t*HM_HC + (r - lr)] = has_inj ? sum : 0.0f;
+        dst[(size_t) T*n + t*HM_HC + (r - lr)] = has_inj ? sum/(float) HM_HC : 0.0f;
     }
 }
 
@@ -243,7 +244,7 @@ static __global__ void __launch_bounds__(256) k_hc_mix_up(
 
 bool ggml_cuda_hc_mix_supported(const ggml_tensor * op) {
     const ggml_tensor * x = op->src[0], * wn = op->src[1], * wd = op->src[2], * wu = op->src[3], * wi = op->src[4];
-    const int64_t n = x->ne[0], lr = wd->ne[1];
+    const int64_t n = x->ne[0], lr = wu->ne[0];
     return x->type == GGML_TYPE_F32 && wn->type == GGML_TYPE_F32 && wd->type == GGML_TYPE_Q8_0 && wu->type == GGML_TYPE_Q8_0 &&
         (wi == nullptr || (wi->type == GGML_TYPE_F32 && ggml_is_contiguous(wi))) && op->type == GGML_TYPE_F32 &&
         x->ne[1] == HM_HC && n % HM_COLS == 0 && n/HM_COLS <= HM_SPS_MAX && x->ne[2] >= 1 && x->ne[2] <= HM_MAXT && lr % 32 == 0 && lr <= HM_MAXLR &&
@@ -254,8 +255,8 @@ bool ggml_cuda_hc_mix_supported(const ggml_tensor * op) {
 template <int T>
 static void hc_mix_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * x = dst->src[0], * wn = dst->src[1], * wd = dst->src[2], * wu = dst->src[3], * wi = dst->src[4];
-    const int n = (int) x->ne[0], lr = (int) wd->ne[1], d = n*HM_HC, ns = d/HM_COLS;
-    const int nrows = lr + (wi ? HM_HC : 0);
+    const int n = (int) x->ne[0], lr = (int) wu->ne[0], nq8 = (int) wd->ne[1], d = n*HM_HC, ns = d/HM_COLS;
+    const int nrows = nq8 + (wi ? HM_HC : 0);   // lr, then hc inject rows (merged q8_0 or f32) if any
     const float eps = ggml_get_op_params_f32(dst, 0);
     cudaStream_t stream = ctx.stream();
     ggml_cuda_pool_alloc<float>      part(ctx.pool(), (size_t) ns*T*nrows);
@@ -264,10 +265,10 @@ static void hc_mix_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_pool_alloc<float>      rs(ctx.pool(), (size_t) T*HM_HC);
     float * out = (float *) dst->data;
     k_hc_mix_down<T><<<dim3(ns, HM_NG), 256, 0, stream>>>((const float *) x->data, (const float *) wn->data, (const char *) wd->data,
-        wd->nb[1], wi ? (const float *) wi->data : nullptr, n, lr, part.get(), ssq.get());
+        wd->nb[1], wi ? (const float *) wi->data : nullptr, n, lr, nq8, part.get(), ssq.get());
     auto * reduce = ns/HM_HC == 10 ? k_hc_mix_reduce<T, 10> : k_hc_mix_reduce<T, 0>;
     reduce<<<T, (lr + HM_HC + 31)/32*32, 0, stream>>>(   // the inject rows are written (0 without w_inject) either way
-        part.get(), ssq.get(), n, lr, wi != nullptr, eps, loq.get(), rs.get(), out);
+        part.get(), ssq.get(), n, lr, nrows > lr, eps, loq.get(), rs.get(), out);
     k_hc_mix_up<T><<<(n + HM_UPC - 1)/HM_UPC, 256, 0, stream>>>((const float *) x->data, (const float *) wn->data, (const char *) wu->data,
         wu->nb[1], loq.get(), rs.get(), n, lr, out);
 }

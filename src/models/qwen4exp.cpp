@@ -394,15 +394,17 @@ llama_model_qwen4exp::graph::build_hc_mix(
     const int64_t nt     = x->ne[2];
 
     // p100-series: the whole read in one op for decode-sized windows (Megla123's fused hc read, reimplemented)
-    // (not yet with a combined down+inject matrix, w_down_inject: the 12-03 upstream layout)
-    if (cparams.fused_hc_mix && il >= 0 && nt <= 8 && hc == 4 && w_down_inject == nullptr && w_down->type == GGML_TYPE_Q8_0 && w_up->type == GGML_TYPE_Q8_0 &&
-            (w_inject == nullptr || w_inject->type == GGML_TYPE_F32) && w_norm->type == GGML_TYPE_F32 && ggml_is_contiguous(x)) {
-        ggml_tensor * hm = ggml_hc_mix(ctx0, x, w_norm, w_down, w_up, w_inject, hparams.f_norm_rms_eps);
+    // also with the merged [down | inject] q8_0 weight (w_down_inject, the 12-03 upstream layout): the op reads its inject rows
+    ggml_tensor * w_dn = w_down_inject ? w_down_inject : w_down;
+    ggml_tensor * w_in = w_down_inject ? nullptr : w_inject;
+    if (cparams.fused_hc_mix && il >= 0 && nt <= 8 && hc == 4 && w_dn->type == GGML_TYPE_Q8_0 && w_up->type == GGML_TYPE_Q8_0 &&
+            (w_in == nullptr || w_in->type == GGML_TYPE_F32) && w_norm->type == GGML_TYPE_F32 && ggml_is_contiguous(x)) {
+        ggml_tensor * hm = ggml_hc_mix(ctx0, x, w_norm, w_dn, w_up, w_in, hparams.f_norm_rms_eps);
         res->add_fused_node({LLM_FUSED_OP_HC_MIX, hm, il});
         ggml_tensor * mixed = ggml_view_2d(ctx0, hm, n_embd, nt, n_embd*ggml_element_size(hm), 0);
         cb(mixed, "hc_mixed", il);
         ggml_tensor * inj = nullptr;
-        if (w_inject) {
+        if (w_inject || w_down_inject) {
             inj = ggml_view_2d(ctx0, hm, hc, nt, hc*ggml_element_size(hm), n_embd*nt*ggml_element_size(hm));
             cb(inj, "hc_inject", il);
         }
