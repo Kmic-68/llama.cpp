@@ -941,6 +941,8 @@ template <ggml_type type>
 static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
     if constexpr (type == GGML_TYPE_F16) {
         return half2{};
+    } else if constexpr (type == GGML_TYPE_Q4_0) {
+        return block_q4_0{}; // p100: the tile kernel's q4_0-direct loader (fattn-tile.cuh), strides in blocks
     } else {
         static_assert(type == -1, "bad type");
     }

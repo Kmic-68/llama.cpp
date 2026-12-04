@@ -8,9 +8,6 @@
 #include "fattn.cuh"
 #include <vector>
 
-// p100: the q4_0-direct tile loader (3f49203da..c6f5211f4) was dropped in the 12-03 upstream merge (upstream rewrote
-// the tile loader); until it is re-ported the tile kernel reads the f16-staged cache
-static bool ggml_cuda_fattn_tile_q4_0_direct(const ggml_tensor * dst) { GGML_UNUSED(dst); return false; }
 
 
 #if !defined(GGML_USE_MUSA)
