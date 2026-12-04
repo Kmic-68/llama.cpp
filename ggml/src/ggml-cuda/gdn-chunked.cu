@@ -75,9 +75,33 @@ static __global__ void gdn_ref_f64(const ggml_cuda_gdn_alt_args p) {
 }
 
 // returns false when the shipped kernel should run
-bool ggml_cuda_gdn_alt(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_alt_args & a) {
+static int gdn_alt_mode() {
     static const int mode = getenv("GGML_CUDA_GDN_CHUNKED") ? atoi(getenv("GGML_CUDA_GDN_CHUNKED")) : 1;
+    return mode;
+}
+
+static bool gdn_alt_ref() {
     static const bool ref = getenv("GGML_CUDA_GDN_REF") && atoi(getenv("GGML_CUDA_GDN_REF")) != 0;
+    return ref;
+}
+
+// the chunked kernel loads q, k, v and the states as float4: every base and stride must be 16-byte aligned
+// (a padded v, e.g. a view into a wider row, is not: misaligned address in test-backend-ops padded_v)
+static bool gdn_alt_aligned(const ggml_cuda_gdn_alt_args & a) {
+    const auto al = [](const void * p) { return ((uintptr_t) p & 15) == 0; };
+    return al(a.q) && al(a.k) && al(a.v) && al(a.curr_state) && al(a.dst) && al(a.state) &&
+        (a.sq1 | a.sq2 | a.sq3 | a.sv1 | a.sv2 | a.sv3 | a.s_row | a.state_slot_stride) % 4 == 0;
+}
+
+// whether ggml_cuda_gdn_alt will take these args (so a replay can be run into the state first)
+bool ggml_cuda_gdn_alt_will_run(const ggml_cuda_gdn_alt_args & a) {
+    const int64_t L = a.K > 1 ? a.n_tokens - (a.K - 1) : a.n_tokens;
+    return gdn_alt_ref() || (gdn_alt_mode() != 0 && L >= GCH && gdn_alt_aligned(a));
+}
+
+bool ggml_cuda_gdn_alt(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_alt_args & a) {
+    const int  mode = gdn_alt_mode();
+    const bool ref  = gdn_alt_ref();
     cudaStream_t stream = ctx.stream();
     if (ref) {
         gdn_ref_f64<<<dim3(a.H, a.n_seqs), 128, 0, stream>>>(a);
@@ -86,7 +110,7 @@ bool ggml_cuda_gdn_alt(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_alt_
     }
     const bool keep = a.K > 1;
     const int64_t L = keep ? a.n_tokens - (a.K - 1) : a.n_tokens;
-    if (mode == 0 || L < GCH) {
+    if (mode == 0 || L < GCH || !gdn_alt_aligned(a)) {
         return false;
     }
     const size_t n = gdn_f32::gdn_ch_scratch_floats(a.H, a.neqk1, a.n_seqs, L);

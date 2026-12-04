@@ -1423,8 +1423,6 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
 // net's state input: skip it and let the kernel read the rows in place (gated_delta_net.cuh).
 // GGML_CUDA_GDN_GATHER=0 turns it off.
 bool ggml_cuda_try_gdn_state_gather(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
-    // off until ported to upstream's replay GDN kernel (12-03 merge)
-    if (true) { GGML_UNUSED(cuda_ctx); GGML_UNUSED(cgraph); GGML_UNUSED(i); return false; }
     static const bool enabled = [] {
         const char * s = getenv("GGML_CUDA_GDN_GATHER");
         return !s || atoi(s) != 0;
@@ -1492,7 +1490,11 @@ bool ggml_cuda_try_gdn_state_gather(ggml_backend_cuda_context * cuda_ctx, const 
             continue;
         }
         if (n->op == GGML_OP_GATED_DELTA_NET && gdn == nullptr && is_alias(n->src[5])) {
-            for (int k = 0; k < 5; ++k) {
+            // the state input only (rs_replay's pending k/v/gb gathers are src 6..8 and stay copies)
+            for (int k = 0; k < GGML_MAX_SRC; ++k) {
+                if (k == 5) {
+                    continue;
+                }
                 if (n->src[k] && is_alias(n->src[k])) {
                     return false;
                 }
