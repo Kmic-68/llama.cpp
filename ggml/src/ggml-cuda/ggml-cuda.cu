@@ -2544,6 +2544,24 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
             s01 *= src0_bs;
             s02 *= src0_bs;
             s03 *= src0_bs;
+        } else if (traits::convert_nc(src0->type) == nullptr && ggml_is_contiguous_rows(src0)) {
+            // no strided converter for this type (e.g. nvfp4): pack the rows densely, then convert
+            const size_t row_size = ggml_row_size(src0->type, ne00);
+            ggml_cuda_pool_alloc<char> packed(ctx.pool(), row_size*ne01*ne02*ne03);
+            for (int64_t i03 = 0; i03 < ne03; ++i03) {
+                for (int64_t i02 = 0; i02 < ne02; ++i02) {
+                    CUDA_CHECK(cudaMemcpy2DAsync(packed.get() + (i03*ne02 + i02)*ne01*row_size, row_size,
+                        (const char *) src0->data + i03*src0->nb[3] + i02*src0->nb[2], src0->nb[1],
+                        row_size, ne01, cudaMemcpyDeviceToDevice, main_stream));
+                }
+            }
+            const auto convert_func = traits::convert(src0->type);
+            GGML_ASSERT(convert_func != nullptr);
+            convert_func(packed.get(), src0_alloc.get(), ggml_nelements(src0), main_stream);
+            s01 = ne00;
+            s02 = ne01*s01;
+            s03 = ne02*s02;
+            is_src0_cont_2 = true;
         } else {
             const auto convert_func = traits::convert_nc(src0->type);
             GGML_ASSERT(convert_func != nullptr);
