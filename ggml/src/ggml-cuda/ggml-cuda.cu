@@ -49,6 +49,7 @@
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
 #include "ggml-cuda/out-prod.cuh"
+#include "ggml-cuda/p60-moe-gemm.cuh"
 #include "ggml-cuda/pad.cuh"
 #include "ggml-cuda/pool2d.cuh"
 #include "ggml-cuda/pool1d.cuh"
@@ -3065,6 +3066,10 @@ bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         }
 
         if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
+            // sm_60: the p60 fp16 expert GEMM where the tile GEMM above declined (it does not take a scale fold)
+            if (!scale_fold && ggml_cuda_p60_moe_gemm(ctx, src0, src1, ids, dst)) {
+                return false;
+            }
             ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, scale_fold ? &fusion : nullptr);
             return scale_fold;
         }

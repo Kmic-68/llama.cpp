@@ -2810,7 +2810,11 @@ private:
             if (skip_current && current == n_tokens_new) {
                 for (auto & ckp : slot.prompt.checkpoints) {
                     if (ckp->n_tokens == n_tokens_new) {
-                        const_cast<common_prompt_checkpoint &>(*ckp).id_task = id_task;   // a tag only (shared, otherwise immutable)
+                        // a tag only (shared, otherwise immutable); a slot-file checkpoint (id_task -1) keeps its mark:
+                        // a failed load of it must fall back
+                        if (ckp->id_task != -1) {
+                            const_cast<common_prompt_checkpoint &>(*ckp).id_task = id_task;
+                        }
                         SLT_TRC(slot, "context checkpoint at n_tokens = %" PRId64 " is current (just restored), kept\n", n_tokens_new);
                         return;
                     }
