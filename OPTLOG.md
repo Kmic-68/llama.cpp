@@ -10166,3 +10166,63 @@ Speed, 27B Q6_K, ABBA twice (first run on warm cards, second on cold):
 
 Gate on the merge (cold cards): tg256 33.39 +- 0.16, PPL 2.6086 (pre-merge 2.6093), full op suite 20062/20062 on
 both CUDA devices.
+
+## 356 — one main line: Pascal paths re-ported onto upstream 59b716523, Qwen4-35B-A3B tuned, p100-optimizations merged (12-04)
+
+Branch moe/upstream-1203 (p100-moe + upstream 59b716523, cdc45b07d) -> f91414c64. Commits: aca943b7b tests compile,
+69855c0e8 FA tile q4_0-direct + GQA-6 + fp32 VKQ fold, 9b3683541 FA vec GQA fold, 291a253ed GDN kernel + gather on
+upstream's replay GDN, 3275baf01 hc_mix merged inject, f91414c64 merge of p100-optimizations.
+
+**"internal AllReduce init failed" is not a regression.** The warning is in every log since September, release builds
+included: `ggml_cuda_ar_pipeline_init` returns null on cc < Volta with P2P, and the fork's Meta-backend P2P AllReduce
+takes over. 27B tg256 pre-merge (a85436b49) vs merged, ABAB: 34.42 / 34.34, 33.76 / 33.63. No change.
+
+**Pascal paths** (upstream's new FA ABI: typed pointers, element strides, KV_rows, indexed bias; upstream's replay GDN):
+- FA tile: block_q4_0 loaders for flash_attn_load_tile_impl (magic-number dequant), hs 256 ncols2 = 6 configs, the fp32
+  VKQ fold (np == 1 only; upstream's np > 1 rows keep fp16). Decode FA shapes (hs 256, GQA 6, q4_0, kv 2k..262k,
+  nb 1..16) equal the pre-merge build to the microsecond; GGML_CUDA_FA_TILE_Q4_0=0 makes nb=16 30-40 % slower.
+- FA vec GQA fold: ported; on these shapes another path wins on both builds (no timing change from the toggle).
+- GDN: p100-optimizations' kernel + upstream's replay (pending tokens replayed with the same arithmetic, rep.keep, fused
+  input stores, n_tokens 0 guarded); replay before the chunked prefill form runs into the state output first. The
+  chunked form now needs 16-byte aligned bases/strides (upstream's padded_v test: misaligned float4). Timings equal
+  pre-merge on every shared shape. State gather back on.
+- KLD, 27B -c 4096 x 8 vs release and vs pre-merge alike: 0.001128, same top 98.9 %, PPL ratio 0.9994. None of the
+  ported paths moves it (each toggled off: identical); it is upstream's math (the 27B's pp path).
+
+**Qwen4-35B-A3B** (qwen4exp, 16k, -sm tensor, MTP, model-card sampling; prompts fixed in q4/ab.sh):
+- MTP head is fine. Acceptance by depth: n-max 1 = 91 % code / 73 % chat; the second draft given the first ~55 % / ~35 %.
+  Chaining one MTP layer decays fast; LLAMA_MTP_CROP on/off identical (not the cause); our MTP graph = upstream's.
+- n-max sweep (tg t/s code / chat): 4 / p 0.2: 52.5 / 42.8; 3 / 0.2: 62.2 / 51.7; 2 / 0.2: 70.8 / 58.2; 1: 62.3 / 56.5;
+  2 / 0.5: 68.6 / 55.2; 4 / 0.7: 53.1 / 40.4. n-max 4 is slow even with few drafts: every draft step costs. -> n-max 2.
+- hc_mix fused for the merged [down | inject] q8_0 weight. Found on the way: upstream 2280f0fd1 moved the 1/hc from
+  build_hc_combine into the mix, so the fused op's inject was hc x too large after the merge (Flash-Next). Fixed.
+  ABAB vs LLAMA_HC_MIX=0 at n-max 2: code 71.6 / 74.3 vs 66.3 / 72.1, chat 56.2 / 61.1 vs 52.4 / 58.0.
+- Prefill: -b 2048 -ub 2048 1290 t/s (pp4096), -b 4096 -ub 2048 1312, -ub 1024 1097, -ub 512 845; -ub 4096 OOM.
+- Net vs the handoff baseline (51.7 / 47.0): ~72 / ~58 t/s.
+
+**Merge of p100-optimizations** (28 commits): conflict resolutions in the merge message; #18's matcher moved to fusion.cu,
+p60 MoE GEMM kept as the fallback behind p100-moe's tile GEMM.
+Gates, 27B: tg256 34.23 / 33.52 vs release 33.07 / 32.34 (ABAB); PPL 2.6085; GATED_DELTA_NET 109/109, HC_MIX 14/14,
+MUL_MAT_ID 1126/1126.
+
+Testing Suite on the merged build (f91414c64). Mini suite: every md5 CHANGED (upstream math), mini PPLs within 0.05 %
+(27B 9832.77 -> 9832.78, 35B 58390 -> 58410, Flash-Next 363988 -> 364055), slot restore exact on all. Real models
+(Qwen4 = Qwen4-35B-A3B now replaces the old Qwen3.6 35B in the real-model set, user 12-04):
+
+| model | 0 ctx code / chat (MTP) | plain | prefill 4k | 260k MTP (accept) | prefill 1.5k @260k | 260k accuracy | VRAM/card @260k MiB |
+|---|---|---|---|---|---|---|---|
+| 27B | 55.25 / 44.75 | 24.45 | 386.5 | 32.56 (0.654) | 146.5 | KLD 0.0011, same top 99.1 % | 15517 / 14665 |
+| Qwen4 | 61.46 / 55.14 | 52.76 | 536.9 | 41.20 (0.699) | 490.7 | PPL 3.9347 (golden written) | 15799 / 15799 |
+| Flash-Next | 36.55 / 38.13 | 33.29 | 351.4 | 30.87 (0.903) | 119.0 | PPL 4.0078 -> 4.0071, KLD 0.052, same top 94.5 % | 15467 / 15727 |
+
+Flash-Next's KLD: its top-10-of-512 routing amplifies upstream's rounding change (the 27B's 0.0011); PPL unchanged.
+The 27B prefill 4k / plain numbers came in under baseline/real.json (-17 % / -27 %) on hot cards after the 260k runs;
+tg256 on cold cards is +1.2 t/s over release, so not re-baselined (no --accept).
+Suite fixes on the way (Testing Suite, not in git): an MTP server can no longer restore slotcheck's plain slot
+(upstream rs_replay changes the recurrent state layout), so real.py makes slots-real/<m>-260k-mtp.bin once; real.py
+stops its server on any error (a leaked 27B server held the port and the next models queried it); tools/slotcheck was
+linked to build-pm's .so.0 regardless of LD_LIBRARY_PATH (rebuilt against the merged tree); Qwen4 scores at -b/-ub 128
+(2048 x 248k logits OOM beside 262k).
+Full op suite: aborted twice on CUDA0 at ~7-8.7k tests, neither in our paths. (1) RMS_NORM bf16: supports_op took upstream's
+bf16, norm.cu kept the fork's f32 kernels (cdc45b07d) -> supports_op now f32 only (bf16 runs on the CPU). (2) MUL_MAT nvfp4
+batched (cuBLAS path): no non-contiguous nvfp4 convert, same as upstream 59b716523 on sm_60; not fixed (no model here uses it).
