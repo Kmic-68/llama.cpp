@@ -970,7 +970,9 @@ bool ggml_cuda_gemm_fold_try(ggml_backend_cuda_context & ctx, const ggml_tensor 
             pt->src[0]->ne[1] >= gemm_fold_min_rows_for(pt->src[0], src1) && pt->src[0]->ne[1] % 4 == 0 &&
             pt->src[0]->ne[1] + M <= INT_MAX && pt->ne[1] == N && pt->op_params[0] == dst->op_params[0] &&
             ggml_cuda_gemm_fold_eligible(ctx, pt->src[0], src1, pt) && ggml_is_contiguous(pt->src[0]) &&
-            ggml_is_contiguous(pt) && pt->src[0]->ne[2] == 1 && pt->src[0]->ne[3] == 1) {
+            ggml_is_contiguous(pt) && pt->src[0]->ne[2] == 1 && pt->src[0]->ne[3] == 1 &&
+            // the graph loop skips a paired partner, so its weight scale (applied after each MUL_MAT) would be lost
+            ggml_get_src_scale(pt, 0) == nullptr) {
         const int64_t M2 = pt->src[0]->ne[1];
         const half * W2 = (const half *) pt->src[0]->data;
         ggml_cuda_pool_alloc<half> w2_alloc(ctx.pool());
