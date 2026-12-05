@@ -10226,3 +10226,12 @@ linked to build-pm's .so.0 regardless of LD_LIBRARY_PATH (rebuilt against the me
 Full op suite: aborted twice on CUDA0 at ~7-8.7k tests, neither in our paths. (1) RMS_NORM bf16: supports_op took upstream's
 bf16, norm.cu kept the fork's f32 kernels (cdc45b07d) -> supports_op now f32 only (bf16 runs on the CPU). (2) MUL_MAT nvfp4
 batched (cuBLAS path): no non-contiguous nvfp4 convert, same as upstream 59b716523 on sm_60; not fixed (no model here uses it).
+Follow-up (12-04 evening): the two full-suite aborts fixed and a third failure found and fixed. RMS_NORM bf16 -> CPU
+(39f6e61bc); a strided nvfp4 weight on the batched cuBLAS path is packed densely before converting (0cd757227); and
+a real fork bug: the Pascal gemm-fold pair launch skipped the partner's NVFP4 weight scale (the graph loop skips a
+paired partner, the scale is applied per MUL_MAT afterwards), MUL_MAT_FUSION_W4A8 nvfp4 n=40960 failed with varying
+error; scaled partners no longer pair (2711aea13). No served model carries weight scales, so outputs are unchanged.
+Full test-backend-ops: 23063/23063 on CUDA0 and CUDA1, 3/3 backends.
+Goldens refreshed for upstream's math (old ones in /mnt/fast/p100-scratch/goldens-pre-1204): suite.py --golden, then
+a check run reads SAME on all 5 mini models (deep restore exact, soaks ok 6 rounds). golden-real 27B / Flash-Next
+rewritten (PPL 3.5417 / 4.0071, same as the run before); Qwen4 at 260k vs its golden: KLD -5e-6, same top 100 %.
