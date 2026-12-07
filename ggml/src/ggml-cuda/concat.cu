@@ -15,6 +15,10 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE) concat_cont(con
                                                                              int64_t   ne0,
                                                                              int64_t   ne1,
                                                                              int64_t   ne2,
+                                                                             int64_t   ne3,
+                                                                             size_t    stride_x,
+                                                                             size_t    stride_y,
+                                                                             size_t    stride_dst,
                                                                              uint3     split_fd) {
     static_assert(dim >= 0 && dim <= 2, "dim must be in [0, 2]");
 
@@ -23,54 +27,69 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE) concat_cont(con
     // split_fd divides by ne0 (dim 0) or by the destination plane (dim 1) with a multiply-shift:
     // sm_60 has no integer divider, so the 64-bit division this used to do per element dominated.
     ggml_cuda_pdl_sync();
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) blockDim.x * gridDim.x) {
-        if constexpr (dim == 0) {
-            const int64_t row = fastdiv((uint32_t) i, split_fd);
-            const int64_t i0  = i - row * ne0;
+    for (int64_t i3 = blockIdx.y; i3 < ne3; i3 += gridDim.y) {
+        const T * x_slice   = x + i3 * stride_x;
+        const T * y_slice   = y + i3 * stride_y;
+        T *       dst_slice = dst + i3 * stride_dst;
 
-            if (i0 < ne00) {
-                dst[i] = x[row * ne00 + i0];
-            } else {
-                dst[i] = y[row * (ne0 - ne00) + (i0 - ne00)];
-            }
-        } else if constexpr (dim == 1) {
-            const int64_t dst_plane  = ne0 * ne1;
-            const int64_t src0_plane = ne0 * ne01;
-            const int64_t src1_plane = dst_plane - src0_plane;
-            const int64_t i2         = fastdiv((uint32_t) i, split_fd);
-            const int64_t i01        = i - i2 * dst_plane;
+        for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) blockDim.x * gridDim.x) {
+            if constexpr (dim == 0) {
+                const int64_t row = fastdiv((uint32_t) i, split_fd);
+                const int64_t i0  = i - row * ne0;
 
-            if (i01 < src0_plane) {
-                dst[i] = x[i2 * src0_plane + i01];
-            } else {
-                dst[i] = y[i2 * src1_plane + (i01 - src0_plane)];
-            }
-        } else {
-            const int64_t src0_size = ne0 * ne1 * ne02;
+                if (i0 < ne00) {
+                    dst_slice[i] = x_slice[row * ne00 + i0];
+                } else {
+                    dst_slice[i] = y_slice[row * (ne0 - ne00) + (i0 - ne00)];
+                }
+            } else if constexpr (dim == 1) {
+                const int64_t dst_plane  = ne0 * ne1;
+                const int64_t src0_plane = ne0 * ne01;
+                const int64_t src1_plane = dst_plane - src0_plane;
+                const int64_t i2         = fastdiv((uint32_t) i, split_fd);
+                const int64_t i01        = i - i2 * dst_plane;
 
-            if (i < src0_size) {
-                dst[i] = x[i];
+                if (i01 < src0_plane) {
+                    dst_slice[i] = x_slice[i2 * src0_plane + i01];
+                } else {
+                    dst_slice[i] = y_slice[i2 * src1_plane + (i01 - src0_plane)];
+                }
             } else {
-                dst[i] = y[i - src0_size];
+                const int64_t src0_size = ne0 * ne1 * ne02;
+
+                if (i < src0_size) {
+                    dst_slice[i] = x_slice[i];
+                } else {
+                    dst_slice[i] = y_slice[i - src0_size];
+                }
             }
         }
     }
 }
 
 template <typename T>
-static void concat_cont_cuda(const T * x,
-                             const T * y,
-                             T *       dst,
-                             int64_t   ne00,
-                             int64_t   ne01,
-                             int64_t   ne02,
-                             int64_t   ne0,
-                             int64_t   ne1,
-                             int64_t   ne2,
-                             int       dim,
-                             cudaStream_t stream) {
-    const int64_t n          = ne0 * ne1 * ne2;
-    const int     num_blocks = (n + CUDA_CONCAT_BLOCK_SIZE - 1) / CUDA_CONCAT_BLOCK_SIZE;
+static void concat_cont_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+                             int dim, cudaStream_t stream) {
+    const T * x     = (const T *) src0->data;
+    const T * y     = (const T *) src1->data;
+    T *       dst_d = (T *) dst->data;
+
+    const int64_t ne00 = ggml_row_size(src0->type, src0->ne[0]) / sizeof(T);
+    const int64_t ne01 = src0->ne[1];
+    const int64_t ne02 = src0->ne[2];
+    const int64_t ne0  = ggml_row_size(dst->type, dst->ne[0]) / sizeof(T);
+    const int64_t ne1  = dst->ne[1];
+    const int64_t ne2  = dst->ne[2];
+    const int64_t ne3  = dst->ne[3];
+
+    const size_t stride_x   = src0->nb[3] / sizeof(T);
+    const size_t stride_y   = src1->nb[3] / sizeof(T);
+    const size_t stride_dst = dst->nb[3] / sizeof(T);
+    const int64_t n         = ne0 * ne1 * ne2;
+    const int64_t blocks_x  = (n + CUDA_CONCAT_BLOCK_SIZE - 1) / CUDA_CONCAT_BLOCK_SIZE;
+    // Each block strides over additional slices when the outer extent exceeds the grid Y limit.
+    const dim3 grid(static_cast<unsigned int>(std::min<int64_t>(blocks_x, INT32_MAX)),
+                    static_cast<unsigned int>(std::min<int64_t>(ne3, 65535)));
 
     // dim 2 does not use fastdiv at all; dims 0 and 1 divide the linear index n
     // by ne0 / (ne0*ne1) respectively, so both numerator and divisor must be in
@@ -81,18 +100,18 @@ static void concat_cont_cuda(const T * x,
     }
 
     if (dim == 0) {
-        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, CUDA_CONCAT_BLOCK_SIZE, 0, stream);
-        ggml_cuda_kernel_launch(concat_cont<T, 0>, launch_params, x, y, dst, ne00, ne01, ne02, ne0, ne1, ne2,
-            init_fastdiv_values((uint32_t) ne0));
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid, CUDA_CONCAT_BLOCK_SIZE, 0, stream);
+        ggml_cuda_kernel_launch(concat_cont<T, 0>, launch_params, x, y, dst_d, ne00, ne01, ne02, ne0, ne1, ne2, ne3,
+                                stride_x, stride_y, stride_dst, init_fastdiv_values((uint32_t) ne0));
         return;
     }
     if (dim == 1) {
-        concat_cont<T, 1><<<num_blocks, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(x, y, dst, ne00, ne01, ne02, ne0, ne1, ne2,
-            init_fastdiv_values((uint32_t) (ne0*ne1)));
+        concat_cont<T, 1><<<grid, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(x, y, dst_d, ne00, ne01, ne02, ne0, ne1, ne2, ne3,
+                                                                     stride_x, stride_y, stride_dst, init_fastdiv_values((uint32_t) (ne0*ne1)));
         return;
     }
-    concat_cont<T, 2><<<num_blocks, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(x, y, dst, ne00, ne01, ne02, ne0, ne1, ne2,
-        init_fastdiv_values(1u));
+    concat_cont<T, 2><<<grid, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(x, y, dst_d, ne00, ne01, ne02, ne0, ne1, ne2, ne3,
+                                                                 stride_x, stride_y, stride_dst, init_fastdiv_values(1u));
 }
 
 template <typename T, int dim>
@@ -325,18 +344,8 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
     GGML_ASSERT(!tail || (dim == 0 && dst->ne[0] <= 64));
     static const bool tiled_ok = [] { const char * e = getenv("GGML_CUDA_CONCAT_TILED"); return !e || atoi(e) != 0; }();
     if (!tail && !gathered && dim != 3 && ggml_is_contiguous_to_3(src0) && ggml_is_contiguous_to_3(src1)) {
-        const T * src0_d = (const T *) src0->data;
-        const T * src1_d = (const T *) src1->data;
-        T *       dst_d  = (T *) dst->data;
-
-        for (int64_t i3 = 0; i3 < dst->ne[3]; i3++) {
-            concat_cont_cuda(
-                    src0_d + i3*(src0->nb[3] / sizeof(T)),
-                    src1_d + i3*(src1->nb[3] / sizeof(T)),
-                    dst_d  + i3*( dst->nb[3] / sizeof(T)),
-                    ggml_row_size(src0->type, src0->ne[0])/sizeof(T), src0->ne[1], src0->ne[2],
-                    ggml_row_size(dst->type, dst->ne[0])/sizeof(T),  dst->ne[1],  dst->ne[2], dim, stream);
-        }
+        // the kernel walks the outer slices itself (one launch for all of them)
+        concat_cont_cuda<T>(src0, src1, dst, dim, stream);
     } else if (!tail && !gathered && dim == 3 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1)) {
         const size_t size0 = ggml_nbytes(src0);
         const size_t size1 = ggml_nbytes(src1);
