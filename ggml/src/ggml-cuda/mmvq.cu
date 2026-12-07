@@ -645,8 +645,16 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
     // VEGA20 devices are the only devices with dense MMQ -> ggml_cuda_should_use_mmq()
     if (cc == GGML_CUDA_CC_VEGA20) {
         switch (type) { // tuned on MI50 (gfx906)
+            case GGML_TYPE_Q4_0:
+            case GGML_TYPE_Q4_1:
+                return ne11 <= 4;
+            case GGML_TYPE_Q3_K:
             case GGML_TYPE_Q4_K:
-                return ne11 <= 7;
+            case GGML_TYPE_Q5_K:
+            case GGML_TYPE_Q6_K:
+            case GGML_TYPE_IQ4_XS:
+            case GGML_TYPE_Q8_0:
+                return ne11 <= 5;
             case GGML_TYPE_NVFP4:
                 return ne11 <= 6;
             default:
@@ -1008,13 +1016,22 @@ static __global__ void mul_mat_vec_q(
     uint32_t sample_dst;
 
     ggml_cuda_pdl_sync();
-    // MoE host-computed misses (LLAMA_MOE_LRU_HOST): slot -1, the host merge writes that entry's output; nothing to read here
-    if (!shared_expert && ncols_dst == 1 && ids && ids[channel_dst] < 0) {
-        return;
-    }
-    channel_x  = shared_expert ? 0 : ncols_dst == 1 && ids ? ids[channel_dst] : fastdiv(channel_dst, channel_ratio);
-    channel_y  = ncols_dst == 1 && ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
     sample_dst = blockIdx.z;
+    if (ncols_dst == 1 && ids) {
+        const int32_t id = shared_expert ? 0 : ids[channel_dst];
+        if (id < 0) {
+            // a negative id skips the expert, its rows of the result are zero
+            if (threadIdx.y == 0 && threadIdx.x < rows_per_cuda_block && (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < stride_col_dst)) {
+                dst[sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0 + threadIdx.x] = 0.0f;
+            }
+            return;
+        }
+        channel_x = id;
+        channel_y = fastmodulo(channel_dst, nchannels_y);
+    } else {
+        channel_x = shared_expert ? 0 : fastdiv(channel_dst, channel_ratio);
+        channel_y = channel_dst;
+    }
 
     const uint32_t sample_x    = fastdiv(sample_dst, sample_ratio);
     const uint32_t sample_y    = sample_dst;
@@ -1615,10 +1632,15 @@ static __global__ void mul_mat_vec_q_moe(
     }
 
     ggml_cuda_pdl_sync();
-    if (!shared_expert && ids[channel_dst + token_idx * ids_stride] < 0) {
-        return;   // MoE host-computed miss (slot -1), see above
+    const int32_t id = shared_expert ? 0 : ids[channel_dst + token_idx * ids_stride];
+    if (id < 0) {
+        // a negative id skips the expert, its rows of the result are zero
+        if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
+            dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = 0.0f;
+        }
+        return;
     }
-    const uint32_t channel_x = shared_expert ? 0 : ids[channel_dst + token_idx * ids_stride];
+    const uint32_t channel_x = id;
     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y*stride_channel_y + token_idx*stride_col_y;

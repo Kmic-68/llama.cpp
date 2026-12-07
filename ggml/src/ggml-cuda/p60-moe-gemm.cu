@@ -357,8 +357,10 @@ bool ggml_cuda_p60_moe_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor *
     ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tiles(ctx.pool(), ntj);
     const int si1  = ids->nb[1] / sizeof(int32_t);
     const int sis1 = src1->nb[2] / src1->nb[1];
+    // dst/nrows/strides: the helper zeroes the rows of a slot with id -1
     ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tiles.get(),
-        n_experts, n_tokens, n_used, src1->ne[1], bn, si1, sis1, /*write_inverse =*/ false, stream);
+        n_experts, n_tokens, n_used, src1->ne[1], bn, si1, sis1, /*write_inverse =*/ false,
+        (float *) dst->data, (int) M, dst->nb[1] / sizeof(float), dst->nb[2] / sizeof(float), stream);
 
     ggml_cuda_pool_alloc<half2> xs(ctx.pool(), n_pairs * K / 2);
     moe_gather_f16<<<n_pairs, 256, 0, stream>>>((const char *) src1->data, src1->nb[1], ids_src1.get(), (int) K, xs.get());
