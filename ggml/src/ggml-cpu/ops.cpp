@@ -9091,7 +9091,9 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
         memset(VKQ32, 0, DV*sizeof(float));
 
-        const ggml_fp16_t * mp = mask ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
+        // compact causal mask (llama_kv_cache::kq_mask_prefix): I32, the number of leading keys each query keeps
+        const int32_t * keep = mask && mask->type == GGML_TYPE_I32 ? (const int32_t *) mask->data : nullptr;
+        const ggml_fp16_t * mp = mask && !keep ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
 
         // k indices
         const int ik3 = iq3 / rk3;
@@ -9115,7 +9117,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         // ref: https://arxiv.org/pdf/2112.05682.pdf
 
         for (int64_t ic = ic_start; ic < ic_end; ++ic) {
-            float mv = mp ? GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
+            float mv = mp ? GGML_CPU_FP16_TO_FP32(mp[ic]) : keep && ic >= keep[iq1] ? -INFINITY : 0.0f;
             if (bias_row) {
                 GGML_ASSERT(bins[ic] >= 0 && bins[ic] < n_bins);
                 mv += bias_row[bins[ic]];
@@ -9379,11 +9381,12 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             if (mask) {
                 bool can_skip = true;
                 for (int tq = 0; tq < tile_rows; tq++) {
+                    const int32_t * keep = mask->type == GGML_TYPE_I32 ? (const int32_t *) mask->data : nullptr; // compact causal mask, see above
                     const ggml_fp16_t * mp_row = (const ggml_fp16_t *)((const char *) mask->data + (iq1 + tq)*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]);
                     const float   * bias_row = bias      ? (const float   *) ((const char *) bias->data      + (iq3*neq1 + iq1 + tq)*bias->nb[2] + iq2*bias->nb[1]) : nullptr;
                     const int32_t * bins     = bias_idxs ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1 + tq)*bias_idxs->nb[1]) : nullptr;
                     for (int tk = 0; tk < kv_tile; tk++) {
-                        float m = GGML_CPU_FP16_TO_FP32(mp_row[ic + tk]);
+                        float m = keep ? (ic + tk < keep[iq1 + tq] ? 0.0f : -INFINITY) : GGML_CPU_FP16_TO_FP32(mp_row[ic + tk]);
                         if (bias_row) {
                             GGML_ASSERT(bins[ic + tk] >= 0 && bins[ic + tk] < n_bins);
                             m += bias_row[bins[ic + tk]];
